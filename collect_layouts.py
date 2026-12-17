@@ -68,33 +68,76 @@ def valid(points):
             if math.dist((a['x'],a['y']),(b['x'],b['y']))<5:return False
     return True
 
+STATE=DEST.with_name('formations_progress.json')
+
+def save(path,data):
+    tmp=path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+    tmp.replace(path)
+
+def normalize(points):
+    if not valid(points) or abs(points[0]['x']-50)>15 or any(p['y']>=points[0]['y']-4 for p in points[1:]):
+        return None
+    # Only mirror when every multi-player line agrees. Keep position IDs.
+    signs=set()
+    for i,p in enumerate(points[1:],1):
+        for q in points[i+1:]:
+            if q['y']>p['y']+5:
+                return None
+            if abs(p['y']-q['y'])<=5:
+                if abs(p['x']-q['x'])<6:
+                    return None
+                signs.add(p['x']>q['x'])
+    if len(signs)!=1:
+        return None
+    if False in signs:
+        return [dict(p,x=round(100-p['x'],2)) for p in points]
+    return points
+
 def main():
-    if not DEST.exists():raise SystemExit('formations.json missing')
+    from datetime import datetime, timezone, timedelta
+    if not DEST.exists():return
     data=json.loads(DEST.read_text(encoding='utf-8'))
-    pending=[f for f in data if not (f.get('layout_status')=='verified' and len(f.get('layout',[]))==11)]
-    if not pending:print('All layouts already verified');return
-    successes=0
+    state=json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {}
+    attempts=state.setdefault('layout_attempts',{})
+    fresh=set(state.get('new_ids',[]))
+    now=datetime.now(timezone(timedelta(hours=9))).isoformat(timespec='minutes')
+    def priority(f):
+        k=str(f['id'])
+        return (0 if int(k) in fresh and k not in attempts else 1,attempts.get(k,''),f.get('layout_status')=='verified')
+    # Recheck old layouts and keep the last known good result during outages.
+    batch=sorted(data,key=priority)[:BATCH]
+    if not batch:return
+    state['layout_recent']=[]
+    state['layout_failed']=[]
+    for f in batch:attempts[str(f['id'])]=now
+    state['layout_pending']=[f['id'] for f in batch]
+    save(STATE,state)
     with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True,args=['--no-sandbox'])
+        browser=p.chromium.launch(headless=True)
         page=browser.new_page(viewport={'width':1200,'height':1000},device_scale_factor=2)
-        for f in pending[:BATCH]:
-            fid=f['id'];pts=[]
+        for f in batch:
+            fid=int(f['id'])
+            pts=[]
             for pos in range(1,12):
-                try:point=read_position(page,fid,pos)
-                except Exception as e:print('position error',fid,pos,str(e)[:140]);point=None
+                try:
+                    point=read_position(page,fid,pos)
+                except Exception as e:
+                    print('position error',fid,pos,str(e)[:140])
+                    point=None
+                time.sleep(2)
+                if point is None:break
                 pts.append(point)
-                print('layout',fid,pos,point,flush=True)
-                time.sleep(.5)
-            if valid(pts):
-                f['layout']=pts;f['layout_status']='verified';successes+=1
-                print('VERIFIED',fid,flush=True)
+            layout=normalize(pts)
+            if layout:
+                f.update(layout=layout,layout_status='verified',layout_checked=now,layout_version=2)
+                state['layout_recent'].append(f['name'])
+                save(DEST,data)
             else:
-                print('UNVERIFIED',fid,'previous layout retained',flush=True)
+                state['layout_failed'].append(fid)
+            state['layout_pending'].remove(f['id'])
+            save(STATE,state)
+            print('Layout',fid,'OK' if layout else 'retained',flush=True)
         browser.close()
-    if successes:
-        temp=DEST.with_suffix('.tmp')
-        temp.write_text(json.dumps(data,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
-        temp.replace(DEST)
-    print(f'Layout pass: {successes} verified out of {min(len(pending),BATCH)} checked')
 
 if __name__=='__main__':main()
