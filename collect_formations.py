@@ -169,6 +169,10 @@ def main():
                 for key in ('layout_checked','layout_version'):
                     if key in previous:
                         fresh[key] = previous[key]
+            if previous.get('layout_source') == 'rohm-config-v1' and len(previous.get('layout_raw', [])) == 11:
+                for key in ('layout_raw', 'layout_source', 'layout_status', 'layout_checked'):
+                    if key in previous:
+                        fresh[key] = previous[key]
             entry.update(name=name, system=system)
             existing[fid] = fresh
             success += 1
